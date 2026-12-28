@@ -1,20 +1,67 @@
 # Sentinel: consortium fraud-intelligence ledger
 
-> **Before `fablo up`:** `cd chaincode/fraudintel && npm install && npm run build`
-> `dist/` is git-ignored, so a fresh clone must build first.
-> Run everything inside WSL2, not PowerShell.
+Banks share reports about mule accounts on a Hyperledger Fabric ledger, and every payment is checked
+against them before money moves.
 
-Hyperledger Fabric chaincode (TypeScript) for sharing mule-account reports between banks,
-with a 2-bank non-sandbox confirmation rule and a Regulator that can only rule on disputes.
+![Sentinel architecture](docs/architecture.png)
+
+## What it does
+
+- **Passkey sign-in.** No passwords and no SMS OTPs.
+- **Explainable risk score (0-100)** for each payment: allow, step-up or sandbox.
+- **Shared mule reports.** A report is CONFIRMED only when two banks agree.
+- **Fraud ops** review queue, with a read-only copilot that cites its sources.
+- **Private payment records.** Only the two banks involved see the details.
+- **Tamper-evident audit log** (hash chain and Ed25519 signatures).
+
+This is a demo build. Telecom, SIM-swap, device and coaching signals are mocked or injected by an
+operator, and the tokens in `docker-compose.yml` are demo values.
+
+## Tech stack
+
+| Part | Built with |
+|---|---|
+| `web/` | React, TypeScript, Vite, WebAuthn |
+| `api/` | Python, FastAPI, PostgreSQL |
+| `audit/` | Python, FastAPI, PostgreSQL |
+| `ledger-gateway/` | Node.js, TypeScript, Fabric Gateway SDK |
+| `chaincode/fraudintel/` | TypeScript on Hyperledger Fabric 2.5 |
+
+## Quick start
+
+You need Docker, Node.js 20 or later, and Fablo. On Windows, run everything inside WSL2, not PowerShell.
+The smoke scripts also use `jq` and `openssl`.
+
+```bash
+git clone https://github.com/anuraggavit24/sentinel.git && cd sentinel
+(cd chaincode/fraudintel && npm install && npm run build)   # dist/ is git-ignored
+fablo up                                                     # starts the Fabric network
+docker compose up -d --build                                 # Postgres, APIs, ledger gateway
+cd web && npm install && npm run dev
+```
+
+Open http://localhost:5173, or http://localhost:5173/#/demo for the three-bank story.
 
 ## Tests
 
+| Suite | Command | Result (29 Dec 2026) |
+|---|---|---|
+| Chaincode | `cd chaincode/fraudintel && npm test` | 37 passed |
+| Ledger gateway | `cd ledger-gateway && npm test` | 60 passed, 1 skipped |
+| Risk API (needs Postgres) | `cd api && pytest -q` | 278 passed |
+| Audit log (needs Postgres) | `cd audit && python -m pytest -q` | 16 passed |
+
+Run `npm install` first in each Node folder. The Python suites need each folder's `requirements-dev.txt`
+and a test database. The Postgres in `docker-compose.yml` is not published to your machine, so start one:
+
 ```bash
-cd chaincode/fraudintel
-npm test
+docker run -d --name sentinel-testdb -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=sentinel -e POSTGRES_PASSWORD=sentinel -e POSTGRES_DB=sentinel_test postgres:16-alpine
+docker exec sentinel-testdb createdb -U sentinel audit_test
+export DATABASE_URL=postgresql://sentinel:sentinel@localhost:5432/sentinel_test   # audit_test for audit/
 ```
 
-25 chaincode tests (including the queryPayee contract with the risk API) and attack tests:
+The chaincode tests include the queryPayee contract with the risk API and these attack tests:
 - two-sandbox poisoning
 - one bank plus a sandbox capture
 - a dispute escalated through the Regulator
@@ -36,8 +83,9 @@ Uses Fabric 2.5.16 (2.5.15+ is required for Docker Engine 29).
 ## Audit-log service (step 8)
 
 Each bank keeps an append-only log of its decisions in Postgres. Every entry stores the previous
-entry's hash and an Ed25519 signature. The bank anchors the chain head on the ledger with
-`anchorAuditRoot`, and `/verify` checks both the chain and the on-chain anchor.
+entry's hash and an Ed25519 signature. The chain head can be anchored on the ledger with
+`anchorAuditRoot` (the app does not do this automatically yet; `scripts/scenario4.sh` does), and `/verify`
+checks the chain and any anchor you pass to it.
 
 | Attack | Hash chain alone | With on-chain anchor |
 |---|---|---|
@@ -59,7 +107,7 @@ Tests (unit tests always run; API tests need a Postgres via `DATABASE_URL`):
 cd audit
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
-pytest -q
+DATABASE_URL=postgresql://sentinel:sentinel@localhost:5432/audit_test python -m pytest -q
 ```
 
 `DEMO_INSIDER=1` enables `/demo/insider-rewrite` for the demo only. The signing seed in
@@ -243,7 +291,7 @@ Client IP: `X-Forwarded-For` is honoured only when the request comes from a trus
 (`TRUSTED_PROXIES`: loopback and Docker's private range); otherwise it is ignored, so it cannot be spoofed.
 On a single laptop the "client" is still localhost; the fix matters once the app is deployed.
 
-Tests: unit tests for normalisation, every rule and band, and client IP; API tests on Postgres; 21 red-team
+Tests: unit tests for normalisation, every rule and band, and client IP; API tests on Postgres; 29 red-team
 tests (`api/tests/test_redteam.py`); and `web/e2e/payments.e2e.mjs` in real Chrome (takeover → sandbox,
 coached → step-up, ₹1 test payment, FRI hidden from the customer, double-click, validation).
 
@@ -403,7 +451,7 @@ Fabric `fraud-intel` channel, and other banks' reports change the decision.
 browser ──▶ risk API ──HTTP+token──▶ ledger-gateway ──gRPC/TLS, signed as BankA User1──▶ peer0.banka ──▶ queryPayee
 ```
 
-- **`ledger-gateway/`** (Node, Fabric Gateway SDK): a read-only bridge. It can call exactly two chaincode
+- **`ledger-gateway/`** (Node, Fabric Gateway SDK): read-only when first built (writes were added in Module 3a). It can call exactly two chaincode
   functions, `queryPayee` and `ping`, both evaluations (nothing is ordered or written). It is not
   published on the host and needs `LEDGER_TOKEN`. Writes to the ledger come in Module 3, through the
   outbox, with two-bank endorsement.
